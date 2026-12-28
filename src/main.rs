@@ -31,6 +31,8 @@ struct Options {
     features: Option<String>,
     inventory_preset: Option<PathBuf>,
     gain_db: Option<f32>,
+    keep_source_pause: bool,
+    esc_action: Option<String>,
     json: bool,
     events: bool,
 }
@@ -95,6 +97,14 @@ fn parse_options(args: &[OsString]) -> Result<Options, String> {
                         format!("--gain 不是有效数字: {}", value.to_string_lossy())
                     })?);
             }
+            "--keep-source-pause" => options.keep_source_pause = true,
+            "--esc-action" => {
+                options.esc_action = Some(
+                    value_after(args, &mut index, key)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
             "--json" => options.json = true,
             "--events" => options.events = true,
             "-h" | "--help" => return Err("__help__".to_string()),
@@ -115,6 +125,17 @@ fn parse_area_coverage(raw: Option<&str>) -> Result<AudioAreaCoverage, String> {
         "none" => Ok(AudioAreaCoverage::None),
         "countess" => Ok(AudioAreaCoverage::CountessRoute),
         value => Err(format!("--areas 仅支持 all 或 countess，收到: {value}")),
+    }
+}
+
+fn parse_esc_action(raw: Option<&str>) -> Result<Option<bool>, String> {
+    match raw {
+        None => Ok(None),
+        Some("lobby") => Ok(Some(false)),
+        Some("next-game") => Ok(Some(true)),
+        Some(value) => Err(format!(
+            "--esc-action 仅支持 lobby 或 next-game，收到: {value}"
+        )),
     }
 }
 
@@ -270,7 +291,9 @@ fn run_build(mode: AudioModBuildMode, options: Options) -> Result<(), String> {
         include_audio_telemetry,
         include_room_tools,
         include_auto_exit_on_death,
+        keep_source_pause: options.keep_source_pause,
         include_esc_next_game,
+        esc_starts_next_game: parse_esc_action(options.esc_action.as_deref())?,
         include_scene_shortcuts,
         include_party_loot,
         include_jcy_inventory,
@@ -399,6 +422,8 @@ Mod 选项：
   --track all|none|类别列表   默认 all；列表以英文逗号分隔
   --features all|audio|rooms|esc-next-game|hostile-restart|scene-shortcuts|party-loot|inventory-stash|death-exit
                               默认 all（audio+rooms）；双击 Esc、场景重开、玩家拾取按钮、背包与仓库及死亡退房需显式选择 esc-next-game、scene-shortcuts、party-loot、inventory-stash、death-exit
+  --keep-source-pause        房间工具与双击 Esc 保留源 Mod 的暂停菜单按钮与外观
+  --esc-action lobby|next-game 双击 Esc 返回大厅，或直接开始下一局地狱；省略时沿用源 Mod，默认返回大厅
   --inventory-preset <文件>  为 inventory-stash 提供 JCY 布局与贴图，也可通过 D2RHUB_INVENTORY_PRESET 指定。
   --gain <dBFS>              掉落声纹增益，范围 -42 到 -12，默认 -30；敌对提示固定 -18
   --sound-environment <文件> 显式指定 soundenviron.txt

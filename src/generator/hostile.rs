@@ -5,18 +5,21 @@ pub(super) const ID: &str = "hostile_auto_restart";
 pub(super) fn feature_group() -> ModFeatureGroup {
     ModFeatureGroup {
         id: ID.into(),
-        recipe_version: 1,
-        fingerprint: "hostile-restart-v1;control=1;esc=4".into(),
+        recipe_version: 2,
+        fingerprint: "hostile-exit-lobby-v2;control=1;esc=5".into(),
         reused_from_source: false,
     }
 }
 
 pub(super) fn validate_source(group: &ModFeatureGroup) -> Result<(), String> {
+    if group.recipe_version == 1 && group.fingerprint == "hostile-restart-v1;control=1;esc=4" {
+        return Ok(());
+    }
     let supported = feature_group();
     if group.recipe_version != supported.recipe_version
         || group.fingerprint != supported.fingerprint
     {
-        return Err("来源敌对自动重开模块版本不受支持，不能降级覆盖".into());
+        return Err("来源敌对自动退房模块版本不受支持，不能降级覆盖".into());
     }
     Ok(())
 }
@@ -30,7 +33,7 @@ pub(super) fn install(
         read_excel_text(&path)?
     } else {
         read_casc_utf8(
-            storage.ok_or("敌对自动重开需要游戏声音数据")?,
+            storage.ok_or("敌对自动退房需要游戏声音数据")?,
             "data/global/excel/sounds.txt",
         )?
     };
