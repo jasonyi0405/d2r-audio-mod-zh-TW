@@ -274,9 +274,11 @@ fn a_matching_game_takes_the_package_as_it_is_except_for_the_version() {
     assert_eq!(sample.tree("v9.9.9/Map")[VERSION], b"95039");
 }
 
+type Change = Box<dyn Fn(&mut Sample)>;
+
 #[test]
 fn a_different_game_file_stops_before_anything_is_written() {
-    let mut cases: Vec<(String, Box<dyn Fn(&mut Sample)>, Vec<&str>)> = Vec::new();
+    let mut cases: Vec<(String, Change, Vec<&str>)> = Vec::new();
     for path in SHADERS.into_iter().chain(TILES) {
         let name = path.rsplit('/').next().unwrap();
         cases.push((
@@ -294,7 +296,7 @@ fn a_different_game_file_stops_before_anything_is_written() {
             vec![name, "找不到原版"],
         ));
     }
-    let table = |path: &'static str, text: &'static str| -> Box<dyn Fn(&mut Sample)> {
+    let table = |path: &'static str, text: &'static str| -> Change {
         Box::new(move |sample| {
             sample.game.insert(path, text.as_bytes().to_vec());
         })

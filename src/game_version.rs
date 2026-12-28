@@ -30,7 +30,7 @@ fn build_info(text: &str) -> Option<String> {
 
 fn build(text: &str) -> Option<String> {
     let number = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    (number && text.trim_start_matches('0') != "").then(|| text.to_string())
+    (number && !text.trim_start_matches('0').is_empty()).then(|| text.to_string())
 }
 
 /// D2R names its build in the version text; the numeric field is too small for it.
@@ -66,13 +66,17 @@ fn executable(path: &Path) -> Result<String, String> {
     };
     let words = |bytes: &[u8]| {
         bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect::<Vec<_>>()
     };
     let languages = words(query(r"\VarFileInfo\Translation", 1).unwrap_or_default());
     languages
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .find_map(|pair| {
             let key = format!(
                 r"\StringFileInfo\{:04x}{:04x}\FileVersion",
@@ -149,7 +153,7 @@ pub(crate) fn write_sample(path: &Path, version: &str) {
         let written = UpdateResourceW(
             update,
             16 as *const u16,
-            1 as *const u16,
+            std::ptr::without_provenance(1),
             0x0409,
             info.as_ptr().cast(),
             info.len() as u32,
