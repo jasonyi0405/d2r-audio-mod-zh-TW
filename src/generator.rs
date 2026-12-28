@@ -1,5 +1,7 @@
+mod composition;
 mod hostile;
 mod jcy_inventory;
+mod navigation;
 pub(crate) use jcy_inventory::configured_preset as configured_inventory_preset;
 #[cfg(target_os = "windows")]
 pub(crate) use jcy_inventory::preset_available as inventory_preset_available;
@@ -29,6 +31,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MINIMAL_MOD_NAME: &str = "D2RAudioTelemetry";
 const AUDIO_MOD_SUFFIX: &str = "AudioTelemetry";
 pub const AUDIO_MOD_RECIPE_VERSION: u32 = 27;
+// Hub accepts r26 as an additive source for compatible feature groups.
+const MIN_SOURCE_RECIPE_VERSION: u32 = 26;
 pub const AUDIO_TELEMETRY_FEATURE_ID: &str = "audio_telemetry";
 pub const IN_GAME_ROOM_TOOLS_FEATURE_ID: &str = "in_game_room_tools";
 pub const AUTO_EXIT_ON_DEATH_FEATURE_ID: &str = "auto_exit_on_death";
@@ -161,6 +165,8 @@ pub struct BuildAudioModRequest {
     #[serde(default)]
     pub include_jcy_inventory: bool,
     #[serde(default)]
+    pub nav_dir: Option<PathBuf>,
+    #[serde(default)]
     pub inventory_preset: Option<PathBuf>,
     #[serde(default)]
     pub include_hostile_auto_restart: bool,
@@ -176,6 +182,9 @@ pub struct AudioModAsset {
     pub label: String,
     pub sound: String,
     pub relative_path: String,
+    /// Digest of the generated, self-tested FLAC. Older releases omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub source_audio: Option<String>,
     pub preserved_source_audio: bool,
     pub confidence: f32,
@@ -241,20 +250,6 @@ fn inferred_source_mod_name(source_directory: Option<&str>) -> Option<String> {
         Some(leaf.into_owned())
     }
     .filter(|value| !value.trim().is_empty())
-}
-
-fn preserved_source_mod_name(
-    build_mode: AudioModBuildMode,
-    source_directory: Option<&str>,
-    source_report: Option<&BuildAudioModReport>,
-) -> Option<String> {
-    if build_mode == AudioModBuildMode::Minimal {
-        return None;
-    }
-    if let Some(report) = source_report {
-        return report.source_mod_name.clone();
-    }
-    inferred_source_mod_name(source_directory)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,51 +705,62 @@ fn find_source_layout(source: &Path) -> Result<SourceLayout, String> {
             source.display()
         ));
     }
-    if has_any_excel_file(source)
-        || source
-            .file_name()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("excel"))
-    {
-        let mpq = source.ancestors().find(|ancestor| {
-            ancestor
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case("mpq"))
-        });
-        return Ok(SourceLayout {
-            excel: source.to_path_buf(),
-            mpq: mpq.map(Path::to_path_buf),
-        });
-    }
-    if is_mpq_directory(source) || source.join("data/global/excel").is_dir() {
+    if is_mpq_directory(source) {
         return Ok(layout_from_mpq(source.to_path_buf()));
     }
 
-    let mut mpq_directories = std::fs::read_dir(source)
+    // A Mod can be called Excel and may ship loose tables beside its MPQ.
+    // Backups keep the original inner MPQ name even when the outer name changes.
+    let mut mpq_directories = Vec::new();
+    for entry in std::fs::read_dir(source)
         .map_err(|error| format!("读取源目录失败 {}: {error}", source.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| is_mpq_directory(path))
-        .collect::<Vec<_>>();
-    mpq_directories.sort();
-    if let Some(source_name) = source.file_name().and_then(|value| value.to_str()) {
-        if let Some(matching) = mpq_directories.iter().find(|path| {
-            path.file_stem()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(source_name))
-        }) {
-            return Ok(layout_from_mpq(matching.clone()));
+    {
+        let path = entry
+            .map_err(|error| format!("读取源目录项失败 {}: {error}", source.display()))?
+            .path();
+        if is_mpq_directory(&path) {
+            mpq_directories.push(path);
         }
     }
-    if mpq_directories.len() == 1 {
-        return Ok(layout_from_mpq(mpq_directories.remove(0)));
+    if let Some(source_name) = source.file_name().and_then(|value| value.to_str()) {
+        let original = source_name.rsplit_once("_backup_").and_then(|(name, id)| {
+            (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then_some(name)
+        });
+        for name in std::iter::once(source_name).chain(original) {
+            if let Some(matching) = mpq_directories.iter().find(|path| {
+                path.file_stem()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            }) {
+                return Ok(layout_from_mpq(matching.clone()));
+            }
+        }
+    }
+    if let [only] = mpq_directories.as_slice() {
+        return Ok(layout_from_mpq(only.clone()));
     }
     if mpq_directories.len() > 1 {
         return Err(format!(
             "{} 中存在多个 .mpq 文件夹，请直接选择需要加工的 .mpq 文件夹",
             source.display()
         ));
+    }
+    if source.join("data/global/excel").is_dir() {
+        return Ok(layout_from_mpq(source.to_path_buf()));
+    }
+    if has_any_excel_file(source)
+        || source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("excel"))
+    {
+        return Ok(SourceLayout {
+            excel: source.to_path_buf(),
+            mpq: source
+                .ancestors()
+                .find(|p| is_mpq_directory(p))
+                .map(Path::to_path_buf),
+        });
     }
     Err(format!(
         "在 {} 中找不到可加工的 .mpq 文件夹",
@@ -2212,7 +2218,8 @@ fn install_auto_exit_on_death(
         return Ok(false);
     }
 
-    let mut death_modal = read_local_or_casc_json(mpq_directory, storage, YOU_DIED_LAYOUT)?;
+    let (edit, mut death_modal) =
+        composition::JsonEdit::open(mpq_directory, storage, YOU_DIED_LAYOUT)?;
     let children = death_modal
         .as_object_mut()
         .ok_or_else(|| format!("{YOU_DIED_LAYOUT} 顶层必须是 JSON 对象"))?
@@ -2244,7 +2251,7 @@ fn install_auto_exit_on_death(
             }
         }));
     }
-    write_json_layout(mpq_directory, YOU_DIED_LAYOUT, &death_modal)?;
+    edit.save(&death_modal)?;
 
     write_json_layout(
         mpq_directory,
@@ -2303,7 +2310,8 @@ fn install_lobby_return_hint(
     mpq_directory: &Path,
     storage: Option<&crate::game_storage::Storage>,
 ) -> Result<(), String> {
-    let mut lobby = read_local_or_casc_json(mpq_directory, storage, LOBBY_BACKGROUND_LAYOUT)?;
+    let (edit, mut lobby) =
+        composition::JsonEdit::open(mpq_directory, storage, LOBBY_BACKGROUND_LAYOUT)?;
     let children = lobby
         .as_object_mut()
         .ok_or_else(|| format!("{LOBBY_BACKGROUND_LAYOUT} 顶层必须是 JSON 对象"))?
@@ -2343,7 +2351,7 @@ fn install_lobby_return_hint(
             }),
         );
     }
-    write_json_layout(mpq_directory, LOBBY_BACKGROUND_LAYOUT, &lobby)
+    edit.save(&lobby)
 }
 
 // Local zh-TW: keep room creation/recreation controllers intact. Only the
@@ -2417,7 +2425,7 @@ fn install_esc_next_game(
             &serde_json::json!({ "type": "Panel", "name": panel }),
         )?;
     }
-    let mut hud = read_local_or_casc_json(mpq_directory, storage, HUD_WARNINGS_LAYOUT)?;
+    let (edit, mut hud) = composition::JsonEdit::open(mpq_directory, storage, HUD_WARNINGS_LAYOUT)?;
     let children = hud
         .get_mut("children")
         .and_then(serde_json::Value::as_array_mut)
@@ -2426,7 +2434,7 @@ fn install_esc_next_game(
         child.get("name").and_then(serde_json::Value::as_str) != Some("D2RHubCloseEscArm")
     });
     // Persistent HUDs must not close the double-Esc receiver.
-    write_json_layout(mpq_directory, HUD_WARNINGS_LAYOUT, &hud)?;
+    edit.save(&hud)?;
     for relative_path in PAUSE_LAYOUTS {
         // Preserve the room module's navigation; standalone mode starts from native pause.
         let source = if keep_source_pause && !room_tools_available {
@@ -2526,7 +2534,7 @@ fn install_in_game_room_tools(
     let game_storage = storage.ok_or_else(|| {
         "局内房间工具需要从游戏原版重建暂停菜单，请提供可读取的 D2R 游戏目录（含 Steam data/.build.config 或战网 .build.info 与 Data）；不能使用源 Mod 的暂停布局代替。".to_string()
     })?;
-    let mut hud = read_local_or_casc_json(mpq_directory, storage, HUD_WARNINGS_LAYOUT)?;
+    let (edit, mut hud) = composition::JsonEdit::open(mpq_directory, storage, HUD_WARNINGS_LAYOUT)?;
     let children = hud
         .as_object_mut()
         .ok_or_else(|| format!("{HUD_WARNINGS_LAYOUT} 顶层必须是 JSON 对象"))?
@@ -2559,7 +2567,7 @@ fn install_in_game_room_tools(
             }
         }),
     );
-    write_json_layout(mpq_directory, HUD_WARNINGS_LAYOUT, &hud)?;
+    edit.save(&hud)?;
 
     for (file_name, document) in [
         ("D2RHubRoomToolbarhd.json", room_toolbar_layout()),
@@ -5036,59 +5044,136 @@ fn read_source_feature_report(layout: &SourceLayout) -> Option<BuildAudioModRepo
         .map(|name| root.join(name))
         .find(|path| path.is_file())
         .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<BuildAudioModReport>(&bytes).ok())
+        .and_then(|bytes| {
+            let mut report = serde_json::from_slice::<BuildAudioModReport>(&bytes).ok()?;
+            // Older additive builds recorded the last operation even for game-only
+            // origins. Only explicit null represents this case, not absent metadata.
+            if report.build_mode == AudioModBuildMode::Augment
+                && report.source_mod_name.is_none()
+                && (MIN_SOURCE_RECIPE_VERSION..=27).contains(&report.recipe_version)
+                && serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()?
+                    .get("source_mod_name")
+                    .is_some_and(serde_json::Value::is_null)
+            {
+                report.build_mode = AudioModBuildMode::Minimal;
+            }
+            Some(report)
+        })
         .filter(|report| {
             report.producer == "d2r-audio-mod"
-                && report.recipe_version >= AUDIO_MOD_RECIPE_VERSION
+                && report.recipe_version >= MIN_SOURCE_RECIPE_VERSION
                 && !report.feature_groups.is_empty()
         })
 }
 
-fn source_asset_exists(mpq: &Path, relative_path: &str) -> bool {
-    let relative = relative_path.replace('\\', "/");
-    [
+fn audio_digest(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if size == 0 {
+        return Err("声纹文件为空".into());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verify_generated_audio(mpq: &Path, asset: &AudioModAsset) -> Result<(), String> {
+    use std::path::Component;
+    let relative = asset.relative_path.replace('\\', "/");
+    if !Path::new(&relative)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("声纹路径无效".into());
+    }
+    let path = [
         "data/hd/global/sfx",
         "data/global/sfx",
         "data/hd/global/music",
         "data/global/music",
     ]
     .iter()
-    .any(|root| mpq.join(root).join(&relative).is_file())
+    .map(|root| mpq.join(root).join(&relative))
+    .find(|file| file.is_file())
+    .ok_or("缺少声纹文件")?;
+    if let Some(expected) = &asset.sha256 {
+        if audio_digest(&path)? != *expected {
+            return Err("声纹文件摘要不匹配".into());
+        }
+        return Ok(());
+    }
+    // Legacy generated FLACs have a declared sample count. Verify frame CRCs
+    // and reject truncation even when the last retained frame is complete.
+    let mut reader = claxon::FlacReader::open(&path).map_err(|e| e.to_string())?;
+    let info = reader.streaminfo();
+    let mut blocks = reader.blocks();
+    let mut frames = 0u64;
+    let mut buffer = Vec::new();
+    while let Some(block) = blocks.read_next_or_eof(buffer).map_err(|e| e.to_string())? {
+        if block.channels() != info.channels {
+            return Err("声纹文件声道异常".into());
+        }
+        frames += u64::from(block.duration());
+        buffer = block.into_buffer();
+    }
+    if frames == 0 || info.samples.is_some_and(|expected| expected != frames) {
+        return Err("声纹文件不完整".into());
+    }
+    Ok(())
 }
 
 fn reusable_audio_report<'a>(
-    layout: &SourceLayout,
+    layout: Option<&SourceLayout>,
     source_report: Option<&'a BuildAudioModReport>,
-    fingerprint: &str,
-    recipe_version: u32,
-) -> Option<&'a BuildAudioModReport> {
-    let report = source_report?;
-    let group = report
+    requested: Option<&str>,
+) -> Result<Option<&'a BuildAudioModReport>, String> {
+    let (Some(layout), Some(report)) = (layout, source_report) else {
+        return Ok(None);
+    };
+    let Some(group) = report
         .feature_groups
         .iter()
-        .find(|group| group.id == AUDIO_TELEMETRY_FEATURE_ID)?;
-    if group.recipe_version != recipe_version
-        || !matches!(recipe_version, 9 | AUDIO_TELEMETRY_FEATURE_RECIPE_VERSION)
-        || group.fingerprint != fingerprint
-        || report.protocol_version != PROTOCOL_VERSION
+        .find(|group| group.id == AUDIO_TELEMETRY_FEATURE_ID)
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        group.recipe_version,
+        9 | AUDIO_TELEMETRY_FEATURE_RECIPE_VERSION
+    ) || report.protocol_version != PROTOCOL_VERSION
     {
-        return None;
+        return Err("来源声纹配方或协议不支持直接复用，请从未经加工的原始来源重做".into());
     }
-    let root = source_manifest_directory(layout)?;
+    if let Some(fingerprint) = requested {
+        let requested_settings = fingerprint.split_once(';').map(|(_, rest)| rest);
+        let installed_settings = group.fingerprint.split_once(';').map(|(_, rest)| rest);
+        if requested_settings != installed_settings {
+            return Err("更改声纹追踪类别、地区或增益需要从未经加工的原始来源重做".into());
+        }
+    }
+    let root = source_manifest_directory(layout).ok_or("声纹来源缺少外层 Mod 目录")?;
     if !root.join(AREA_CATALOG_FILE_NAME).is_file() || !root.join(ITEM_CATALOG_FILE_NAME).is_file()
     {
-        return None;
+        return Err("来源声纹目录不完整，请从未经加工的原始来源重做".into());
     }
-    let mpq = layout.mpq.as_deref()?;
-    report
+    let mpq = layout.mpq.as_deref().ok_or("声纹来源缺少 MPQ 目录")?;
+    for asset in report
         .rune_assets
         .iter()
         .chain(&report.item_assets)
         .chain(&report.area_assets)
         .chain(&report.terror_assets)
         .chain(&report.frontend_assets)
-        .all(|asset| source_asset_exists(mpq, &asset.relative_path))
-        .then_some(report)
+    {
+        verify_generated_audio(mpq, asset).map_err(|e| {
+            format!(
+                "无法复用来源声纹 {}：{e}，请从未经加工的原始来源重做",
+                asset.relative_path
+            )
+        })?;
+    }
+    Ok(Some(report))
 }
 
 fn write_mod_manifests(directory: &Path, report: &BuildAudioModReport) -> Result<(), String> {
@@ -5116,6 +5201,7 @@ where
         && !request.include_room_tools
         && !request.include_esc_next_game
         && !request.include_party_loot
+        && request.nav_dir.is_none()
         && !request.include_jcy_inventory
         && !request.include_scene_shortcuts
         && !request.include_auto_exit_on_death
@@ -5213,29 +5299,15 @@ where
     }) {
         return Err("旧加工成品包含场景声纹，请在 Hub 使用同名重做并选择未经加工的原始源 Mod；不能把旧场景音当成干净基线继续增补".into());
     }
-    if request.include_audio_telemetry
-        && source_feature_report.as_ref().is_some_and(|report| {
-            report.feature_groups.iter().any(|g| {
-                g.id == AUDIO_TELEMETRY_FEATURE_ID
-                    && g.fingerprint.split(';').any(|part| part == "areas=none")
-                        != (request.area_coverage == AudioAreaCoverage::None)
-            })
-        })
-    {
-        return Err("更改地区声纹需要从未经加工的原始源 Mod 重做，不能复用已有场景音".into());
-    }
     let audio_fingerprint = audio_feature_fingerprint(&request);
-    let reusable_audio = source_layout
-        .as_ref()
-        .and_then(|layout| {
-            reusable_audio_report(
-                layout,
-                source_feature_report.as_ref(),
-                &audio_fingerprint,
-                AUDIO_TELEMETRY_FEATURE_RECIPE_VERSION,
-            )
-        })
-        .cloned();
+    let inherited_audio = reusable_audio_report(
+        source_layout.as_ref(),
+        source_feature_report.as_ref(),
+        request
+            .include_audio_telemetry
+            .then_some(audio_fingerprint.as_str()),
+    )?;
+    let reusable_audio = inherited_audio.filter(|_| request.include_audio_telemetry);
     let base_mod_name = requested_mod_name(
         request.mod_name.as_deref(),
         request.build_mode,
@@ -5300,12 +5372,29 @@ where
     let staging_mod_directory = staging.path.clone();
     let mpq_directory = staging_mod_directory.join(format!("{mod_name}.mpq"));
     let final_mpq_directory = final_mod_directory.join(format!("{mod_name}.mpq"));
-    let source_mod_copied = request.build_mode == AudioModBuildMode::Augment;
+    // The operation can be augment even when the original baseline is the game.
+    // Persist the baseline so a later clean rebuild never uses this output as its source.
+    let report_build_mode = source_feature_report
+        .as_ref()
+        .map_or(request.build_mode, |report| report.build_mode);
+    let source_mod_name = match source_feature_report.as_ref() {
+        Some(report) => report.source_mod_name.clone(),
+        None if request.build_mode == AudioModBuildMode::Augment => {
+            inferred_source_mod_name(request.source_directory.as_deref())
+        }
+        None => None,
+    };
+    let copying_mpq = source_layout
+        .as_ref()
+        .is_some_and(|layout| layout.mpq.is_some());
+    let source_mod_copied = copying_mpq && report_build_mode == AudioModBuildMode::Augment;
     progress(BuildProgress::new(
         "baseline",
         15,
-        if source_mod_copied {
+        if copying_mpq {
             "正在复制现有 Mod，原文件不会被修改…"
+        } else if request.build_mode == AudioModBuildMode::Augment {
+            "正在读取现有数据表，原文件不会被修改…"
         } else {
             "正在创建纯净识别 Mod…"
         },
@@ -5334,6 +5423,27 @@ where
         )?,
     };
 
+    let source_excel_directory = if report_build_mode == AudioModBuildMode::Minimal {
+        format!(
+            "CASC:{}:data/global/excel",
+            game_root
+                .as_deref()
+                .unwrap_or_else(|| Path::new("?"))
+                .display()
+        )
+    } else {
+        layout.excel.to_string_lossy().into_owned()
+    };
+    let navigation = if let Some(dir) = &request.nav_dir {
+        progress(BuildProgress::new(
+            "navigation",
+            22,
+            "正在检查 D2RNav 导航与怪物标记…",
+        ));
+        Some(navigation::prepare(dir)?)
+    } else {
+        None
+    };
     let inventory = jcy_inventory::prepare(
         &mpq_directory,
         storage.as_ref(),
@@ -5478,11 +5588,11 @@ where
             .map(|report| report.feature_groups.clone())
             .unwrap_or_default();
         feature_groups.retain(|group| {
-            group.id != AUDIO_TELEMETRY_FEATURE_ID
-                && group.id != IN_GAME_ROOM_TOOLS_FEATURE_ID
-                && group.id != AUTO_EXIT_ON_DEATH_FEATURE_ID
+            group.id != IN_GAME_ROOM_TOOLS_FEATURE_ID && group.id != AUTO_EXIT_ON_DEATH_FEATURE_ID
         });
-        feature_groups.push(audio_feature_group(audio_fingerprint.clone(), true));
+        for group in &mut feature_groups {
+            group.reused_from_source = true;
+        }
         if room_tools_available {
             feature_groups.push(room_tools_feature_group(
                 !room_tools_installed && source_has_room_tools,
@@ -5505,6 +5615,7 @@ where
             feature_groups.push(scene_shortcuts::feature_group());
             capabilities.push(scene_shortcuts::ID.into());
         }
+        navigation::record(&navigation, &mut feature_groups, &mut capabilities);
         if let Some((group, _)) = &inventory {
             feature_groups.retain(|existing| existing.id != jcy_inventory::ID);
             feature_groups.push(group.clone());
@@ -5530,18 +5641,14 @@ where
                 .unwrap_or_default()
                 .as_secs(),
             protocol_version: PROTOCOL_VERSION,
-            build_mode: request.build_mode,
+            build_mode: report_build_mode,
             area_coverage: reused.area_coverage,
             mod_name: mod_name.clone(),
             mod_directory: final_mod_directory.to_string_lossy().into_owned(),
             mpq_directory: final_mpq_directory.to_string_lossy().into_owned(),
-            source_excel_directory: layout.excel.to_string_lossy().into_owned(),
+            source_excel_directory,
             source_mod_copied,
-            source_mod_name: preserved_source_mod_name(
-                request.build_mode,
-                request.source_directory.as_deref(),
-                source_feature_report.as_ref(),
-            ),
+            source_mod_name,
             sound_environment_source: reused.sound_environment_source.clone(),
             launch_arguments: format!("-mod {mod_name} -txt"),
             rune_assets: reused.rune_assets.clone(),
@@ -5581,6 +5688,7 @@ where
             }
             report.notes.push("已安装独立敌对提示音与双击 Esc 返回大厅；无需场景、掉落识别。开启游戏声音后，由 Hub 的敌对自动重开设置控制执行范围。".into());
         }
+        navigation::finish(navigation, storage.as_ref(), &mpq_directory, &mut report)?;
         write_mod_manifests(&staging_mod_directory, &report)?;
         write_file(
             &staging_mod_directory.join("README-安装与测试.txt"),
@@ -5676,19 +5784,7 @@ where
             return Err("死亡后自动退出安装失败：没有找到可安全复用的完整死亡界面布局".to_string());
         }
 
-        let preserved_audio = source_feature_report.as_ref().and_then(|report| {
-            let group = report
-                .feature_groups
-                .iter()
-                .find(|group| group.id == AUDIO_TELEMETRY_FEATURE_ID)?;
-            reusable_audio_report(
-                &layout,
-                Some(report),
-                &group.fingerprint,
-                group.recipe_version,
-            )
-            .cloned()
-        });
+        let preserved_audio = inherited_audio;
         if let (Some(source_root), Some(_)) =
             (source_manifest_directory(&layout), preserved_audio.as_ref())
         {
@@ -5784,7 +5880,7 @@ where
                     && value != TERROR_ZONE_STATE_CAPABILITY
             });
         }
-        let preserved = preserved_audio.as_ref();
+        let preserved = preserved_audio;
         feature_groups.retain(|group| group.id != ESC_NEXT_GAME_FEATURE_ID);
         capabilities.retain(|capability| capability != ESC_NEXT_GAME_CAPABILITY);
         if esc_next_game_available {
@@ -5797,6 +5893,7 @@ where
             feature_groups.push(scene_shortcuts::feature_group());
             capabilities.push(scene_shortcuts::ID.into());
         }
+        navigation::record(&navigation, &mut feature_groups, &mut capabilities);
         if let Some((group, _)) = &inventory {
             feature_groups.retain(|existing| existing.id != jcy_inventory::ID);
             feature_groups.push(group.clone());
@@ -5822,20 +5919,16 @@ where
                 .unwrap_or_default()
                 .as_secs(),
             protocol_version: PROTOCOL_VERSION,
-            build_mode: request.build_mode,
+            build_mode: report_build_mode,
             area_coverage: preserved
                 .map(|report| report.area_coverage)
                 .unwrap_or(request.area_coverage),
             mod_name: mod_name.clone(),
             mod_directory: final_mod_directory.to_string_lossy().into_owned(),
             mpq_directory: final_mpq_directory.to_string_lossy().into_owned(),
-            source_excel_directory: layout.excel.to_string_lossy().into_owned(),
+            source_excel_directory,
             source_mod_copied,
-            source_mod_name: preserved_source_mod_name(
-                request.build_mode,
-                request.source_directory.as_deref(),
-                source_feature_report.as_ref(),
-            ),
+            source_mod_name,
             sound_environment_source: preserved
                 .map(|report| report.sound_environment_source.clone())
                 .unwrap_or_default(),
@@ -5894,6 +5987,7 @@ where
             }
             report.notes.push("已安装独立敌对提示音与双击 Esc 返回大厅；无需场景、掉落识别。开启游戏声音后，由 Hub 的敌对自动重开设置控制执行范围。".into());
         }
+        navigation::finish(navigation, storage.as_ref(), &mpq_directory, &mut report)?;
         write_mod_manifests(&staging_mod_directory, &report)?;
         write_file(
             &staging_mod_directory.join("README-安装与测试.txt"),
@@ -6273,13 +6367,18 @@ where
     } else {
         patch_sound_environ_and_levels(environments, levels, &areas)?
     };
-    write_file(&excel_output.join("levels.txt"), levels.to_text())?;
-    write_file(
-        &excel_output.join("soundenviron.txt"),
-        environments.to_text(),
-    )?;
-    write_file(&excel_output.join("misc.txt"), misc.to_text())?;
-    write_file(&excel_output.join("sounds.txt"), sounds.to_text())?;
+    for (file, base, content) in [
+        ("levels.txt", &levels_baseline, levels.to_text()),
+        (
+            "soundenviron.txt",
+            &sound_environment_baseline,
+            environments.to_text(),
+        ),
+        ("misc.txt", &misc_baseline, misc.to_text()),
+        ("sounds.txt", &sounds_baseline, sounds.to_text()),
+    ] {
+        composition::write_table(&excel_output.join(file), &base.text, &content)?;
+    }
     if needs_item_mapping {
         write_file(
             &mpq_directory.join("data/hd/items/items.json"),
@@ -6367,6 +6466,7 @@ where
                 label: asset_label(marker, &areas, &item_catalog_entries),
                 sound: definition.sound,
                 relative_path: definition.relative_path,
+                sha256: Some(audio_digest(&output_path)?),
                 source_audio: resolved_source.as_ref().map(|source| source.label.clone()),
                 preserved_source_audio: source_audio.is_some(),
                 confidence,
@@ -6517,6 +6617,7 @@ where
         feature_groups.push(scene_shortcuts::feature_group());
         capabilities.push(scene_shortcuts::ID.into());
     }
+    navigation::record(&navigation, &mut feature_groups, &mut capabilities);
     if let Some((group, _)) = &inventory {
         feature_groups.retain(|existing| existing.id != jcy_inventory::ID);
         feature_groups.push(group.clone());
@@ -6542,21 +6643,17 @@ where
             .unwrap_or_default()
             .as_secs(),
         protocol_version: PROTOCOL_VERSION,
-        build_mode: request.build_mode,
+        build_mode: report_build_mode,
         area_coverage: request.area_coverage,
         mod_name: mod_name.clone(),
         mod_directory: final_mod_directory.to_string_lossy().to_string(),
         mpq_directory: final_mpq_directory.to_string_lossy().to_string(),
-        source_excel_directory: if request.build_mode == AudioModBuildMode::Minimal {
-            format!(
-                "CASC:{}:data/global/excel",
-                game_root.as_deref().unwrap_or_else(|| Path::new("?" )).display()
-            )
-        } else if misc_baseline.from_source_mod
+        source_excel_directory: if report_build_mode == AudioModBuildMode::Minimal
+            || (misc_baseline.from_source_mod
             && sounds_baseline.from_source_mod
-            && levels_baseline.from_source_mod
+            && levels_baseline.from_source_mod)
         {
-            layout.excel.to_string_lossy().into_owned()
+            source_excel_directory
         } else {
             format!(
                 "mixed:misc.txt={};sounds.txt={};levels.txt={}",
@@ -6564,11 +6661,7 @@ where
             )
         },
         source_mod_copied,
-        source_mod_name: preserved_source_mod_name(
-            request.build_mode,
-            request.source_directory.as_deref(),
-            source_feature_report.as_ref(),
-        ),
+        source_mod_name,
         sound_environment_source: "mapped area ambience + OCR fallback".into(),
         launch_arguments: format!("-mod {mod_name} -txt"),
         rune_assets,
@@ -6618,6 +6711,7 @@ where
         }
         report.notes.push("已安装独立敌对提示音与双击 Esc 返回大厅；无需场景、掉落识别。开启游戏声音后，由 Hub 的敌对自动重开设置控制执行范围。".into());
     }
+    navigation::finish(navigation, storage.as_ref(), &mpq_directory, &mut report)?;
     write_mod_manifests(&staging_mod_directory, &report)?;
     write_file(
         &staging_mod_directory.join("README-安装与测试.txt"),
@@ -7148,6 +7242,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -7230,6 +7325,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: true,
@@ -7313,6 +7409,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: true,
@@ -7343,7 +7440,14 @@ mod tests {
         let source_flac = source_mpq
             .join("data/hd/global/sfx")
             .join(relative_path.replace('\\', "/"));
-        write_file(&source_flac, b"already-generated-audio").unwrap();
+        write_marker_flac(
+            &source_flac,
+            TelemetryMarker::Rune { rune_number: 1 },
+            None,
+            MarkerConfig::default(),
+        )
+        .unwrap();
+        let original = std::fs::read(&source_flac).unwrap();
         write_file(
             &source_root.join(AREA_CATALOG_FILE_NAME),
             br#"{"protocol_version":7,"source_levels":"fixture","areas":[]}"#,
@@ -7390,6 +7494,7 @@ mod tests {
                 label: "El".to_string(),
                 sound: "fixture".to_string(),
                 relative_path: relative_path.to_string(),
+                sha256: None,
                 source_audio: None,
                 preserved_source_audio: false,
                 confidence: 1.0,
@@ -7422,6 +7527,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -7446,10 +7552,7 @@ mod tests {
         let output_flac = output
             .join("AudioAndRooms/AudioAndRooms.mpq/data/hd/global/sfx")
             .join(relative_path.replace('\\', "/"));
-        assert_eq!(
-            std::fs::read(output_flac).unwrap(),
-            b"already-generated-audio"
-        );
+        assert_eq!(std::fs::read(output_flac).unwrap(), original);
         assert!(output
             .join("AudioAndRooms")
             .join(AREA_CATALOG_FILE_NAME)
@@ -7654,6 +7757,127 @@ mod tests {
         assert_eq!(layout.mpq.as_deref(), Some(mpq.as_path()));
         assert_eq!(layout.excel, excel);
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn death_exit_request(source: &Path, output: &Path, name: &str) -> BuildAudioModRequest {
+        serde_json::from_value(serde_json::json!({
+            "source_directory": source,
+            "output_directory": output,
+            "mod_name": name,
+            "include_audio_telemetry": false,
+            "include_room_tools": false,
+            "include_auto_exit_on_death": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn outer_mod_and_backup_prefer_the_correct_mpq_over_loose_tables() {
+        let root = std::env::temp_dir().join(format!("layout-{}", uuid::Uuid::new_v4()));
+        let output = root.join("output");
+        for name in [
+            "Control",
+            "Excel",
+            "Notes",
+            "Both",
+            "Foo_backup_0123456789abcdef0123456789abcdef",
+        ] {
+            let source = root.join(name);
+            let original = name.split("_backup_").next().unwrap();
+            let mpq = source.join(format!("{original}.mpq"));
+            let marker = "data/global/ui/custom-marker.txt";
+            write_file(&mpq.join(marker), b"source").unwrap();
+            write_file(
+                &mpq.join("modinfo.json"),
+                br#"{author:'original',savepath:'custom/'}"#,
+            )
+            .unwrap();
+            write_file(&mpq.join(YOU_DIED_LAYOUT), b"{children:[]}").unwrap();
+            match name {
+                "Notes" => write_file(&source.join("levels.txt"), b"notes").unwrap(),
+                "Both" => std::fs::create_dir_all(source.join("data/global/excel")).unwrap(),
+                _ if name.contains("_backup_") => {
+                    std::fs::create_dir_all(source.join("Other.mpq")).unwrap();
+                }
+                _ => {}
+            }
+            let report = build(death_exit_request(&source, &output, name)).unwrap();
+            let staged = Path::new(&report.mpq_directory);
+            assert!(report.source_mod_copied);
+            assert_eq!(report.source_mod_name.as_deref(), Some(name));
+            assert_eq!(std::fs::read(staged.join(marker)).unwrap(), b"source");
+            assert!(!staged.join(format!("{original}.mpq")).exists());
+            let info = parse_json_value(&read_utf8(&staged.join("modinfo.json")).unwrap()).unwrap();
+            assert_eq!(info["author"], "original");
+            assert_eq!(info["savepath"], "custom/");
+        }
+        let bare = root.join("tables");
+        write_file(&bare.join("levels.txt"), b"table").unwrap();
+        let layout = find_source_layout(&bare).unwrap();
+        assert!(layout.mpq.is_none());
+        assert_eq!(layout.excel, bare);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn additive_build_keeps_r26_disabled_death_exit_and_original_lineage() {
+        let root = std::env::temp_dir().join(format!("origin-{}", uuid::Uuid::new_v4()));
+        let source = root.join("Plain");
+        write_file(
+            &source.join("Plain.mpq").join(YOU_DIED_LAYOUT),
+            b"{children:[]}",
+        )
+        .unwrap();
+        let mut first = build(death_exit_request(&source, &root.join("initial"), "Demo")).unwrap();
+        let first_mpq = Path::new(&first.mpq_directory);
+        install_auto_exit_on_death(first_mpq, None, false, &mut Vec::new()).unwrap();
+        first.recipe_version = 26;
+        for (case, mode, external) in [
+            ("external", AudioModBuildMode::Augment, true),
+            ("game", AudioModBuildMode::Minimal, false),
+            ("legacy", AudioModBuildMode::Augment, false),
+        ] {
+            first.build_mode = mode;
+            first.source_mod_copied = mode == AudioModBuildMode::Augment;
+            first.source_mod_name = external.then(|| "Plain".into());
+            first.source_excel_directory = first_mpq
+                .join("data/global/excel")
+                .to_string_lossy()
+                .into_owned();
+            write_mod_manifests(Path::new(&first.mod_directory), &first).unwrap();
+            let mut input = PathBuf::from(&first.mod_directory);
+            for step in ["one", "two"] {
+                let report = build(death_exit_request(
+                    &input,
+                    &root.join(case).join(step),
+                    "Demo",
+                ))
+                .unwrap();
+                assert!(auto_exit_on_death_layouts_are_current(
+                    Path::new(&report.mpq_directory),
+                    false
+                ));
+                assert_eq!(
+                    report.feature_groups,
+                    [auto_exit_on_death_feature_group(true)]
+                );
+                assert_eq!(report.source_mod_name, first.source_mod_name);
+                assert_eq!(report.source_mod_copied, external);
+                assert_eq!(
+                    report.build_mode,
+                    if external {
+                        AudioModBuildMode::Augment
+                    } else {
+                        AudioModBuildMode::Minimal
+                    }
+                );
+                if !external {
+                    assert!(report.source_excel_directory.starts_with("CASC:"));
+                }
+                input = PathBuf::from(report.mod_directory);
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8253,6 +8477,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -8369,6 +8594,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -8385,6 +8611,42 @@ mod tests {
         )
         .unwrap();
         assert!(!dropped_levels.contains("audio_telemetry"));
+        let mut request =
+            death_exit_request(Path::new(&drops_only.mod_directory), &output, "Rejected");
+        request.area_coverage = AudioAreaCoverage::None;
+        request.include_audio_telemetry = true;
+        request.gain_db = Some(-26.0);
+        let first_rune = Path::new(&drops_only.mpq_directory)
+            .join("data/hd/global/sfx/audio_telemetry/runes/r01.flac");
+        let intact = std::fs::read(&first_rune).unwrap();
+        for categories in [vec!["gems".into()], vec![]] {
+            request.tracked_categories = categories;
+            assert!(build(request.clone()).unwrap_err().contains("追踪类别"));
+            assert!(!output.join("Rejected").exists());
+            assert_eq!(std::fs::read(&first_rune).unwrap(), intact);
+        }
+        request.tracked_categories = vec![CATEGORY_RUNES.to_string()];
+        let mut legacy = drops_only.clone();
+        legacy.rune_assets[0].sha256 = None;
+        assert!(drops_only.rune_assets[0].sha256.is_some());
+        for manifest in [&drops_only, &legacy] {
+            write_mod_manifests(Path::new(&manifest.mod_directory), manifest).unwrap();
+            verify_generated_audio(Path::new(&manifest.mpq_directory), &manifest.rune_assets[0])
+                .unwrap();
+            for invalid in [&intact[..0], &intact[..intact.len() / 2]] {
+                std::fs::write(&first_rune, invalid).unwrap();
+                for explicit in [true, false] {
+                    request.include_audio_telemetry = explicit;
+                    let error = build(request.clone()).unwrap_err();
+                    assert!(
+                        error.contains("r01.flac") && error.contains("重做"),
+                        "{error}"
+                    );
+                    assert!(!output.join("Rejected").exists());
+                }
+            }
+            std::fs::write(&first_rune, &intact).unwrap();
+        }
         let report = build(BuildAudioModRequest {
             build_mode: AudioModBuildMode::Augment,
             area_coverage: AudioAreaCoverage::CountessRoute,
@@ -8403,6 +8665,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -8581,6 +8844,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -8627,6 +8891,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: true,
@@ -8678,6 +8943,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
@@ -8730,6 +8996,7 @@ mod tests {
             include_scene_shortcuts: false,
             include_party_loot: false,
             include_jcy_inventory: false,
+            nav_dir: None,
             inventory_preset: None,
             include_hostile_auto_restart: false,
             include_auto_exit_on_death: false,
