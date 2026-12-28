@@ -184,6 +184,15 @@ impl Sample {
     }
 
     fn build_from(&self, source: &str, mode: &str) -> Result<BuildAudioModReport, String> {
+        self.build_with(source, mode, &format!("v9.9.9/{mode}"))
+    }
+
+    fn build_with(
+        &self,
+        source: &str,
+        mode: &str,
+        package: &str,
+    ) -> Result<BuildAudioModReport, String> {
         let at = |path: &str| self.root.join(path).to_string_lossy().into_owned();
         let request: BuildAudioModRequest = serde_json::from_value(json!({
             "build_mode": "augment",
@@ -192,7 +201,7 @@ impl Sample {
             "output_directory": at("out"),
             "mod_name": format!("With{mode}"),
             "include_audio_telemetry": false, "include_room_tools": false,
-            "nav_dir": at(&format!("v9.9.9/{mode}"))
+            "nav_dir": at(package)
         }))
         .unwrap();
         build(request)
@@ -384,6 +393,29 @@ fn a_new_kind_of_shader_or_tile_that_the_game_lacks_is_the_packages_own() {
         sample.output(&report, "data/hd/shaders/ps_nav_p.bin"),
         Some(vec![2])
     );
+}
+
+/// The Hub names a user's own export by its content instead of a version.
+#[test]
+fn a_users_own_export_is_labelled_by_its_content() {
+    let sample = Sample::new();
+    sample.write();
+    let label = "custom-1a2b3c4d5e6f";
+    fs::rename(
+        sample.root.join("v9.9.9"),
+        sample.root.join(format!("v{label}")),
+    )
+    .unwrap();
+    for mode in ["Full", "Map"] {
+        let report = sample
+            .build_with("Mine", mode, &format!("v{label}/{mode}"))
+            .unwrap();
+        let group = &report.feature_groups[0];
+        assert_eq!(group.fingerprint, format!("{label}-zhCN-{mode}"));
+        assert_eq!(group.id, format!("d2rnav_{}", mode.to_lowercase()));
+        // The build of the export does not reach the Mod either.
+        assert_eq!(sample.output(&report, VERSION).unwrap(), b"95032");
+    }
 }
 
 #[test]
