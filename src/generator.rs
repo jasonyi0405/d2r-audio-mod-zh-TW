@@ -2,6 +2,9 @@ mod composition;
 mod hostile;
 mod jcy_inventory;
 mod navigation;
+mod navigation_layer;
+#[cfg(test)]
+mod navigation_tests;
 pub(crate) use jcy_inventory::configured_preset as configured_inventory_preset;
 #[cfg(target_os = "windows")]
 pub(crate) use jcy_inventory::preset_available as inventory_preset_available;
@@ -5440,7 +5443,11 @@ where
             22,
             "正在检查 D2RNav 导航与怪物标记…",
         ));
-        Some(navigation::prepare(dir)?)
+        Some(navigation::prepare(
+            dir,
+            storage.as_ref(),
+            game_root.as_deref(),
+        )?)
     } else {
         None
     };

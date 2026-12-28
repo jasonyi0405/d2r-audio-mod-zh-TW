@@ -103,11 +103,13 @@ fn compose(
 
 /// Apply an independent data tree after generated edits, in deterministic order.
 /// Only a real NotFound means a new resource. I/O or decode errors abort staging.
+/// Files for which `handled` answers yes are left to the caller.
 pub(super) fn overlay(
     storage: &Storage,
     root: &Path,
     mpq: &Path,
     owner: &str,
+    handled: fn(&str) -> bool,
     log: &mut Vec<AudioModCompatibility>,
 ) -> Result<(), String> {
     let mut todo = vec![root.join("data")];
@@ -135,6 +137,9 @@ pub(super) fn overlay(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
+        if handled(&rel) {
+            continue;
+        }
         let target = mpq.join(&rel);
         let incoming = fs::read(&path).map_err(|e| e.to_string())?;
         if !target.is_file() {

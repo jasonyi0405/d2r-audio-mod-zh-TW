@@ -1,10 +1,12 @@
 //! Check navigation mode and resources. The version is optional metadata.
-use super::{composition, ModFeatureGroup};
+use super::{composition, navigation_layer as layer, ModFeatureGroup};
 use crate::game_storage::Storage;
 use std::path::{Path, PathBuf};
 pub(super) struct Installed {
     group: ModFeatureGroup,
     dir: PathBuf,
+    /// The build of the installed game, which the finished Mod must name.
+    game_version: String,
 }
 pub(super) fn finish(
     nav: Option<Installed>,
@@ -12,17 +14,38 @@ pub(super) fn finish(
     mpq: &Path,
     report: &mut super::BuildAudioModReport,
 ) -> Result<(), String> {
-    if let Some(layer) = nav {
+    let icons = || layer::unit_icons(mpq).map(|path| std::fs::read(path).ok());
+    let before = icons();
+    if let Some(nav) = nav {
+        let storage = storage.ok_or("导航加工需要游戏原版数据")?;
+        let owner = &nav.group.fingerprint;
         composition::overlay(
-            storage.ok_or("导航加工需要游戏原版数据")?,
-            &layer.dir,
+            storage,
+            &nav.dir,
             mpq,
-            &layer.group.fingerprint,
+            owner,
+            layer::is_handled_here,
             &mut report.compatibility,
         )?;
+        layer::merge_scenes(
+            &|rel| storage.read(&super::casc_path(rel)),
+            &nav.dir,
+            mpq,
+            owner,
+            &mut report.compatibility,
+        )?;
+        super::write_file(&mpq.join(layer::VERSION_FILE), &nav.game_version)?;
     }
     // An additive build can inherit Map without downloading a new layer.
-    normalize_map_resources(mpq, &report.feature_groups)
+    normalize_map_resources(mpq, &report.feature_groups)?;
+    if before
+        .iter()
+        .zip(icons())
+        .any(|(before, after)| before.is_some() && *before != after)
+    {
+        report.compatibility.push(layer::icons_restored_note());
+    }
+    Ok(())
 }
 
 fn remove_map_override(path: &Path) -> Result<(), String> {
@@ -54,12 +77,18 @@ fn remove_overlay_timers(node: &mut serde_json::Value) -> bool {
 }
 
 fn normalize_map_resources(mpq: &Path, groups: &[ModFeatureGroup]) -> Result<(), String> {
-    if !groups.iter().any(|group| group.id == "d2rnav_map") {
+    let map = groups.iter().any(|group| group.id == "d2rnav_map");
+    if !map && !groups.iter().any(|group| group.id.starts_with("d2rnav_")) {
         return Ok(());
     }
-    let automap = mpq.join("data/hd/global/ui/automap");
-    for name in ["units.sprite", "units.lowend.sprite"] {
-        remove_map_override(&automap.join(name))?;
+    // The Hub accepts no unit icons in a Map product, whatever their size.
+    if map || !layer::unit_icons_fit(mpq) {
+        for icon in layer::unit_icons(mpq) {
+            remove_map_override(&icon)?;
+        }
+    }
+    if !map {
+        return Ok(());
     }
     // A standalone Full/Head/Feet source has no Hub manifest. Remove only
     // D2RNav's launcher and dedicated overlay assets in the staged copy.
@@ -156,8 +185,19 @@ fn only_map_restores_original_unit_icons_in_staged_copy() {
         "other.sprite",
     ];
     fs::create_dir_all(source.join(relative).join("default01")).unwrap();
-    for name in icons.into_iter().chain(other) {
+    for name in other {
         fs::write(source.join(relative).join(name), b"source").unwrap();
+    }
+    // Icons of the game's own size, which the other modes can work with.
+    let mut sheets = Vec::new();
+    for (name, size) in icons.into_iter().zip([[560u32, 36, 68], [288, 18, 34]]) {
+        let mut sheet = vec![0; 32];
+        sheet[6..8].copy_from_slice(&(size[2] as u16).to_le_bytes());
+        sheet[8..12].copy_from_slice(&size[0].to_le_bytes());
+        sheet[12..16].copy_from_slice(&size[1].to_le_bytes());
+        sheet[20] = 8;
+        fs::write(source.join(relative).join(name), &sheet).unwrap();
+        sheets.push(sheet);
     }
     super::copy_directory(&source, &staged).unwrap();
     normalize_map_resources(&staged, &[]).unwrap();
@@ -171,12 +211,9 @@ fn only_map_restores_original_unit_icons_in_staged_copy() {
         let groups = [group];
         normalize_map_resources(&staged, &groups).unwrap();
         normalize_map_resources(&staged, &groups).unwrap();
-        for name in icons {
+        for (name, sheet) in icons.into_iter().zip(&sheets) {
             assert_eq!(staged.join(relative).join(name).is_file(), mode != "Map");
-            assert_eq!(
-                fs::read(source.join(relative).join(name)).unwrap(),
-                b"source"
-            );
+            assert_eq!(&fs::read(source.join(relative).join(name)).unwrap(), sheet);
         }
         for name in other {
             assert_eq!(
@@ -216,7 +253,11 @@ fn version_is_optional_metadata() {
     assert_eq!(package_version(Path::new("v4.2.0/Map")), "4.2.0");
 }
 
-pub(super) fn prepare(dir: &Path) -> Result<Installed, String> {
+pub(super) fn prepare(
+    dir: &Path,
+    storage: Option<&Storage>,
+    game_root: Option<&Path>,
+) -> Result<Installed, String> {
     let version = package_version(dir);
     let mode = dir
         .file_name()
@@ -231,8 +272,13 @@ pub(super) fn prepare(dir: &Path) -> Result<Installed, String> {
     {
         return Err("导航资源或模式无效".into());
     }
+    let (Some(storage), Some(game_root)) = (storage, game_root) else {
+        return Err("导航加工需要游戏原版数据".into());
+    };
+    layer::check(&|rel| storage.read(&super::casc_path(rel)), dir)?;
     Ok(Installed {
         dir: dir.to_owned(),
+        game_version: crate::game_version::read(game_root)?,
         group: ModFeatureGroup {
             id: format!("d2rnav_{}", mode.to_ascii_lowercase()),
             recipe_version: 1,

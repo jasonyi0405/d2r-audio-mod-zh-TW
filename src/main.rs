@@ -1,6 +1,7 @@
 mod audio;
 mod casc_path;
 mod game_storage;
+mod game_version;
 mod generator;
 #[cfg(target_os = "windows")]
 mod gui;

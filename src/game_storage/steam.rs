@@ -290,6 +290,56 @@ impl StaticStorage {
     }
 }
 
+/// Writes a small container that holds the given files, for tests only.
+#[cfg(test)]
+pub(crate) fn write_sample(dir: &Path, files: &[(&str, &[u8])]) {
+    let (mut paths, mut spans, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, (name, bytes)) in files.iter().enumerate() {
+        let archive = (index + 1) as u32;
+        paths.push(name.len() as u8);
+        paths.extend(name.bytes());
+        paths.push(255);
+        paths.extend((spans.len() as u32).to_be_bytes());
+        spans.push(1);
+        spans.extend([0; 4]);
+        spans.extend((bytes.len() as u32).to_be_bytes());
+        // Two bytes per key position: the padding below keeps the table that large.
+        spans.extend((index as u16 * 16).to_be_bytes());
+        let mut key = [0; 16];
+        key[10..12].copy_from_slice(&(archive as u16).to_be_bytes());
+        keys.extend(key);
+        let mut blob = b"BLTE\0\0\0\x24\x0f\0\0\x01".to_vec();
+        blob.extend((bytes.len() as u32 + 1).to_be_bytes());
+        blob.extend((bytes.len() as u32).to_be_bytes());
+        blob.extend([0; 16]);
+        blob.push(b'N');
+        blob.extend(*bytes);
+        fs::write(dir.join(format!("00-{archive:08x}.data")), blob).unwrap();
+    }
+    keys.resize(keys.len().max(512), 0);
+    let mut directory = vec![0; 46];
+    directory[..5].copy_from_slice(b"TVFS\x01");
+    directory[6] = 16;
+    for (index, part) in [&paths, &spans, &keys].into_iter().enumerate() {
+        let start = directory.len() as u32;
+        directory[12 + index * 8..16 + index * 8].copy_from_slice(&start.to_be_bytes());
+        directory[16 + index * 8..20 + index * 8]
+            .copy_from_slice(&(part.len() as u32).to_be_bytes());
+        directory.extend_from_slice(part);
+    }
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    io::Write::write_all(&mut packed, &directory).unwrap();
+    fs::write(dir.join("00-00000000.data"), packed.finish().unwrap()).unwrap();
+    let empty = "0".repeat(32);
+    fs::write(
+        dir.join(".build.config"),
+        format!(
+            "vfs-root = {empty} {empty}\nkey-layout-index-bits = 0\nkey-layout-0 = 8 16 32 1\n"
+        ),
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

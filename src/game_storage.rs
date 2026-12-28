@@ -1,6 +1,8 @@
 //! Reads game assets by virtual name, independently of the distribution's archive layout.
 use std::{io, path::Path};
 mod steam;
+#[cfg(test)]
+pub(crate) use steam::write_sample;
 pub(crate) enum Storage {
     BattleNet(casc_core::Storage),
     Steam(steam::StaticStorage),
