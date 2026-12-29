@@ -100,8 +100,8 @@ const SCENES: &str = "data/hd/env/preset/";
 const SHADERS: &str = "data/hd/shaders/";
 
 /// Files that are merged here instead of by `composition::overlay`.
-/// The unit icons in a Map package are the game's own. Copying them would only
-/// replace the Mod's.
+/// The unit icons in the Map and MapWalk packages are the game's own. Copying
+/// them would only replace the Mod's.
 pub(super) fn is_handled_here(rel: &str) -> bool {
     is_scene(rel) || rel.eq_ignore_ascii_case(VERSION_FILE) || is_unit_icon(rel)
 }

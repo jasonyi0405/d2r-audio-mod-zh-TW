@@ -439,7 +439,7 @@ Mod 选项：
                               默认 all（audio+rooms）；双击 Esc、场景重开、玩家拾取按钮、背包与仓库及死亡退房需显式选择 esc-next-game、scene-shortcuts、party-loot、inventory-stash、death-exit
   --keep-source-pause        房间工具与双击 Esc 保留源 Mod 的暂停菜单按钮与外观
   --esc-action lobby|next-game 双击 Esc 返回大厅，或直接开始下一局地狱；省略时沿用源 Mod，默认返回大厅
-  --nav-dir <目录>          使用 --features d2rnav，指定解压后的 Full、Map、Head 或 Feet 目录（包含 data），父目录版本号可选。
+  --nav-dir <目录>          使用 --features d2rnav，指定解压后的 Full、Map、MapWalk、Head 或 Feet 目录（包含 data），父目录版本号可选。
   --inventory-preset <文件>  为 inventory-stash 提供 JCY 布局与贴图，也可通过 D2RHUB_INVENTORY_PRESET 指定。
   --gain <dBFS>              掉落声纹增益，范围 -42 到 -12，默认 -30；敌对提示固定 -18
   --sound-environment <文件> 显式指定 soundenviron.txt

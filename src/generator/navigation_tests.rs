@@ -173,7 +173,7 @@ impl Sample {
         crate::game_storage::write_sample(&storage, &files);
         crate::game_version::write_sample(&self.root.join("game/D2R.exe"), "3.4.95032");
         write(&self.root.join("mods/Mine/Mine.mpq"), &self.source);
-        for mode in ["Map", "Full"] {
+        for mode in ["Map", "MapWalk", "Full"] {
             write(&self.root.join("v9.9.9").join(mode), &self.package);
         }
         write_file(&self.root.join("v9.9.9/Full").join(OVERLAY), b"{}").unwrap();
@@ -408,7 +408,7 @@ fn a_users_own_export_is_labelled_by_its_content() {
         sample.root.join(format!("v{label}")),
     )
     .unwrap();
-    for mode in ["Full", "Map"] {
+    for mode in ["Full", "Map", "MapWalk"] {
         let report = sample
             .build_with("Mine", mode, &format!("v{label}/{mode}"))
             .unwrap();
@@ -616,6 +616,13 @@ fn unit_icons_stay_only_when_the_navigation_can_find_them() {
         (Some(large.clone()), Some(small.clone()), "Map", true),
         (Some(large.clone()), Some(mini[1].clone()), "Map", false),
         (Some(mini[0].clone()), Some(mini[1].clone()), "Map", false),
+        (Some(large.clone()), Some(small.clone()), "MapWalk", true),
+        (
+            Some(mini[0].clone()),
+            Some(mini[1].clone()),
+            "MapWalk",
+            false,
+        ),
         (None, None, "Full", false),
         (None, None, "Map", false),
     ];
@@ -641,13 +648,14 @@ fn unit_icons_stay_only_when_the_navigation_can_find_them() {
         assert_eq!(notes(&report), noted, "{index}");
         assert_eq!(sample.tree("mods/Mine/Mine.mpq"), mine, "{index}");
     }
-    // Since 4.3.0 the Map package brings the game's own icons itself. They must
+    // Since 4.3.0 the minimap packages bring the game's own icons. They must
     // neither end up in the Mod nor replace the icons that came with it.
     let drawn = [large, small].map(|mut sheet| {
         sheet.extend(b"drawn by the Mod's author");
         sheet
     });
-    for own in [None, Some(drawn)] {
+    let kinds = ["Map", "MapWalk"].map(|mode| [(None, mode), (Some(drawn.clone()), mode)]);
+    for (own, mode) in kinds.into_iter().flatten() {
         let mut sample = Sample::new();
         sample
             .package
@@ -656,13 +664,13 @@ fn unit_icons_stay_only_when_the_navigation_can_find_them() {
             sample.source.extend(ICONS.into_iter().zip(own));
         }
         sample.write();
-        let report = sample.build("Map").unwrap();
+        let report = sample.build(mode).unwrap();
         assert!(notes(&report).is_empty());
         for (index, path) in ICONS.into_iter().enumerate() {
             let expected = own.as_ref().map(|own| own[index].clone());
             assert_eq!(sample.output(&report, path), expected, "{path}");
         }
-        // The Hub's `validate_map_output` refuses a Map product with any of these.
+        // The Hub's `validate_map_output` refuses a minimap product with any of these.
         for path in [
             OVERLAY,
             "data/hd/global/ui/panel/hud_02/navwatch_full.sprite",
