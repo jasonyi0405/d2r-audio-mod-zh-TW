@@ -77,17 +77,16 @@ fn remove_overlay_timers(node: &mut serde_json::Value) -> bool {
 }
 
 fn normalize_map_resources(mpq: &Path, groups: &[ModFeatureGroup]) -> Result<(), String> {
-    let map = groups.iter().any(|group| group.id == "d2rnav_map");
-    if !map && !groups.iter().any(|group| group.id.starts_with("d2rnav_")) {
+    if !groups.iter().any(|group| group.id.starts_with("d2rnav_")) {
         return Ok(());
     }
-    // The Hub accepts no unit icons in a Map product, whatever their size.
-    if map || !layer::unit_icons_fit(mpq) {
+    // A Mod keeps its own unit icons in every mode, unless D2RNav cannot recognize them.
+    if !layer::unit_icons_fit(mpq) {
         for icon in layer::unit_icons(mpq) {
             remove_map_override(&icon)?;
         }
     }
-    if !map {
+    if !groups.iter().any(|group| group.id == "d2rnav_map") {
         return Ok(());
     }
     // A standalone Full/Head/Feet source has no Hub manifest. Remove only
@@ -172,7 +171,7 @@ fn map_removes_only_d2rnav_overlay_timers_and_dedicated_assets() {
 }
 
 #[test]
-fn only_map_restores_original_unit_icons_in_staged_copy() {
+fn all_modes_preserve_staged_automap_resources() {
     use std::fs;
     let root = std::env::temp_dir().join(format!("nav-units-{}", uuid::Uuid::new_v4()));
     let source = root.join("source.mpq");
@@ -188,7 +187,7 @@ fn only_map_restores_original_unit_icons_in_staged_copy() {
     for name in other {
         fs::write(source.join(relative).join(name), b"source").unwrap();
     }
-    // Icons of the game's own size, which the other modes can work with.
+    // Icons of the game's own size, which D2RNav can work with.
     let mut sheets = Vec::new();
     for (name, size) in icons.into_iter().zip([[560u32, 36, 68], [288, 18, 34]]) {
         let mut sheet = vec![0; 32];
@@ -212,7 +211,7 @@ fn only_map_restores_original_unit_icons_in_staged_copy() {
         normalize_map_resources(&staged, &groups).unwrap();
         normalize_map_resources(&staged, &groups).unwrap();
         for (name, sheet) in icons.into_iter().zip(&sheets) {
-            assert_eq!(staged.join(relative).join(name).is_file(), mode != "Map");
+            assert_eq!(&fs::read(staged.join(relative).join(name)).unwrap(), sheet);
             assert_eq!(&fs::read(source.join(relative).join(name)).unwrap(), sheet);
         }
         for name in other {

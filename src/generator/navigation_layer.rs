@@ -100,8 +100,16 @@ const SCENES: &str = "data/hd/env/preset/";
 const SHADERS: &str = "data/hd/shaders/";
 
 /// Files that are merged here instead of by `composition::overlay`.
+/// The unit icons in a Map package are the game's own. Copying them would only
+/// replace the Mod's.
 pub(super) fn is_handled_here(rel: &str) -> bool {
-    is_scene(rel) || rel.eq_ignore_ascii_case(VERSION_FILE)
+    is_scene(rel) || rel.eq_ignore_ascii_case(VERSION_FILE) || is_unit_icon(rel)
+}
+
+fn is_unit_icon(rel: &str) -> bool {
+    UNIT_ICONS
+        .iter()
+        .any(|(name, _)| rel.eq_ignore_ascii_case(&format!("{AUTOMAP}/{name}")))
 }
 
 fn is_scene(rel: &str) -> bool {
@@ -637,6 +645,7 @@ fn add(scene: &mut Value, own: Own) -> Result<(), ()> {
     })
 }
 
+const AUTOMAP: &str = "data/hd/global/ui/automap";
 const UNIT_ICONS: [(&str, [u32; 4]); 2] = [
     // Sheet width and height, frame width, frames: the game's own sizes.
     ("units.sprite", [560, 36, 68, 8]),
@@ -644,7 +653,7 @@ const UNIT_ICONS: [(&str, [u32; 4]); 2] = [
 ];
 
 pub(super) fn unit_icons(mpq: &Path) -> [PathBuf; 2] {
-    let folder = mpq.join("data/hd/global/ui/automap");
+    let folder = mpq.join(AUTOMAP);
     UNIT_ICONS.map(|(name, _)| folder.join(name))
 }
 

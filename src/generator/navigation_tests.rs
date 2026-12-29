@@ -613,7 +613,8 @@ fn unit_icons_stay_only_when_the_navigation_can_find_them() {
             false,
         ),
         (Some(large.clone()), None, "Full", true),
-        (Some(large.clone()), Some(small.clone()), "Map", false),
+        (Some(large.clone()), Some(small.clone()), "Map", true),
+        (Some(large.clone()), Some(mini[1].clone()), "Map", false),
         (Some(mini[0].clone()), Some(mini[1].clone()), "Map", false),
         (None, None, "Full", false),
         (None, None, "Map", false),
@@ -640,22 +641,35 @@ fn unit_icons_stay_only_when_the_navigation_can_find_them() {
         assert_eq!(notes(&report), noted, "{index}");
         assert_eq!(sample.tree("mods/Mine/Mine.mpq"), mine, "{index}");
     }
-    // Since 4.3.0 the Map package brings icons of the original size itself.
-    let mut sample = Sample::new();
-    sample
-        .package
-        .extend(ICONS.into_iter().zip(original_icons()));
-    sample.write();
-    let report = sample.build("Map").unwrap();
-    assert!(notes(&report).is_empty());
-    // The Hub's `validate_map_output` refuses a Map product with any of these.
-    let refused = [
-        OVERLAY,
-        "data/hd/global/ui/panel/hud_02/navwatch_full.sprite",
-        "data/hd/global/ui/panel/hud_02/navwatch_full.lowend.sprite",
-    ];
-    for path in refused.into_iter().chain(ICONS) {
-        assert_eq!(sample.output(&report, path), None, "{path}");
+    // Since 4.3.0 the Map package brings the game's own icons itself. They must
+    // neither end up in the Mod nor replace the icons that came with it.
+    let drawn = [large, small].map(|mut sheet| {
+        sheet.extend(b"drawn by the Mod's author");
+        sheet
+    });
+    for own in [None, Some(drawn)] {
+        let mut sample = Sample::new();
+        sample
+            .package
+            .extend(ICONS.into_iter().zip(original_icons()));
+        if let Some(own) = own.clone() {
+            sample.source.extend(ICONS.into_iter().zip(own));
+        }
+        sample.write();
+        let report = sample.build("Map").unwrap();
+        assert!(notes(&report).is_empty());
+        for (index, path) in ICONS.into_iter().enumerate() {
+            let expected = own.as_ref().map(|own| own[index].clone());
+            assert_eq!(sample.output(&report, path), expected, "{path}");
+        }
+        // The Hub's `validate_map_output` refuses a Map product with any of these.
+        for path in [
+            OVERLAY,
+            "data/hd/global/ui/panel/hud_02/navwatch_full.sprite",
+            "data/hd/global/ui/panel/hud_02/navwatch_full.lowend.sprite",
+        ] {
+            assert_eq!(sample.output(&report, path), None, "{path}");
+        }
     }
 }
 
