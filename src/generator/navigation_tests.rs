@@ -27,6 +27,7 @@ const ICONS: [&str; 2] = [
     "data/hd/global/ui/automap/units.sprite",
     "data/hd/global/ui/automap/units.lowend.sprite",
 ];
+const MODES: [&str; 5] = ["Map", "MapWalk", "Full", "Head", "Feet"];
 const OVERLAY: &str = "data/global/ui/layouts/d2rnavoverlayhd.json";
 
 type Files = BTreeMap<&'static str, Vec<u8>>;
@@ -173,10 +174,13 @@ impl Sample {
         crate::game_storage::write_sample(&storage, &files);
         crate::game_version::write_sample(&self.root.join("game/D2R.exe"), "3.4.95032");
         write(&self.root.join("mods/Mine/Mine.mpq"), &self.source);
-        for mode in ["Map", "MapWalk", "Full"] {
-            write(&self.root.join("v9.9.9").join(mode), &self.package);
+        for mode in MODES {
+            let package = self.root.join("v9.9.9").join(mode);
+            write(&package, &self.package);
+            if !mode.starts_with("Map") {
+                write_file(&package.join(OVERLAY), b"{}").unwrap();
+            }
         }
-        write_file(&self.root.join("v9.9.9/Full").join(OVERLAY), b"{}").unwrap();
     }
 
     fn build(&self, mode: &str) -> Result<BuildAudioModReport, String> {
@@ -595,88 +599,60 @@ fn navigation_in_an_unexpected_place_is_reported() {
 }
 
 #[test]
-fn unit_icons_stay_only_when_the_navigation_can_find_them() {
+fn every_mode_uses_the_games_own_unit_icons() {
     const NOTE: &str = "小地图单位图标已换回原版";
     let [large, small] = original_icons();
-    let mini = [icon(544, 36, 66, 8), icon(272, 18, 32, 8)];
-    let damaged = b"SpA1".to_vec();
-    // The Mod's icons, the mode, and whether they are still there afterwards.
-    let cases = [
-        (Some(large.clone()), Some(small.clone()), "Full", true),
-        (Some(mini[0].clone()), Some(mini[1].clone()), "Full", false),
-        (Some(large.clone()), Some(mini[1].clone()), "Full", false),
-        (Some(damaged), Some(small.clone()), "Full", false),
-        (
-            Some(icon(560, 36, 68, 9)),
-            Some(small.clone()),
-            "Full",
-            false,
-        ),
-        (Some(large.clone()), None, "Full", true),
-        (Some(large.clone()), Some(small.clone()), "Map", true),
-        (Some(large.clone()), Some(mini[1].clone()), "Map", false),
-        (Some(mini[0].clone()), Some(mini[1].clone()), "Map", false),
-        (Some(large.clone()), Some(small.clone()), "MapWalk", true),
-        (
-            Some(mini[0].clone()),
-            Some(mini[1].clone()),
-            "MapWalk",
-            false,
-        ),
-        (None, None, "Full", false),
-        (None, None, "Map", false),
-    ];
-    for (index, (big, little, mode, stays)) in cases.into_iter().enumerate() {
-        let mut sample = Sample::new();
-        let had = big.is_some();
-        for (path, bytes) in ICONS.into_iter().zip([&big, &little]) {
-            sample
-                .source
-                .extend(bytes.iter().map(|bytes| (path, bytes.clone())));
-        }
-        sample.write();
-        let mine = sample.tree("mods/Mine/Mine.mpq");
-        let report = sample.build(mode).unwrap();
-        let expected = |icon: Option<Vec<u8>>| icon.filter(|_| stays);
-        assert_eq!(sample.output(&report, ICONS[0]), expected(big), "{index}");
-        assert_eq!(
-            sample.output(&report, ICONS[1]),
-            expected(little),
-            "{index}"
-        );
-        let noted = if had && !stays { vec![NOTE] } else { vec![] };
-        assert_eq!(notes(&report), noted, "{index}");
-        assert_eq!(sample.tree("mods/Mine/Mine.mpq"), mine, "{index}");
-    }
-    // Since 4.3.0 the minimap packages bring the game's own icons. They must
-    // neither end up in the Mod nor replace the icons that came with it.
-    let drawn = [large, small].map(|mut sheet| {
+    let drawn = original_icons().map(|mut sheet| {
         sheet.extend(b"drawn by the Mod's author");
         sheet
     });
-    let kinds = ["Map", "MapWalk"].map(|mode| [(None, mode), (Some(drawn.clone()), mode)]);
-    for (own, mode) in kinds.into_iter().flatten() {
-        let mut sample = Sample::new();
-        sample
-            .package
-            .extend(ICONS.into_iter().zip(original_icons()));
-        if let Some(own) = own.clone() {
-            sample.source.extend(ICONS.into_iter().zip(own));
-        }
-        sample.write();
-        let report = sample.build(mode).unwrap();
-        assert!(notes(&report).is_empty());
-        for (index, path) in ICONS.into_iter().enumerate() {
-            let expected = own.as_ref().map(|own| own[index].clone());
-            assert_eq!(sample.output(&report, path), expected, "{path}");
-        }
-        // The Hub's `validate_map_output` refuses a minimap product with any of these.
-        for path in [
-            OVERLAY,
-            "data/hd/global/ui/panel/hud_02/navwatch_full.sprite",
-            "data/hd/global/ui/panel/hud_02/navwatch_full.lowend.sprite",
-        ] {
-            assert_eq!(sample.output(&report, path), None, "{path}");
+    let mini = [icon(544, 36, 66, 8), icon(272, 18, 32, 8)];
+    // The Mod's icons, and whether the result tells the user they are gone.
+    let cases = [
+        (None, None, false),
+        (Some(large.clone()), Some(small.clone()), false),
+        (Some(large.clone()), None, false),
+        // The same size as the game's, but drawn differently.
+        (Some(drawn[0].clone()), Some(drawn[1].clone()), true),
+        (Some(large), Some(drawn[1].clone()), true),
+        (Some(mini[0].clone()), Some(mini[1].clone()), true),
+        (Some(b"SpA1".to_vec()), Some(small), true),
+    ];
+    for mode in MODES {
+        for (index, (big, little, noted)) in cases.iter().enumerate() {
+            let mut sample = Sample::new();
+            sample.game.extend(ICONS.into_iter().zip(original_icons()));
+            // Since 4.3.0 the minimap packages bring the game's own icons.
+            if mode.starts_with("Map") {
+                sample
+                    .package
+                    .extend(ICONS.into_iter().zip(original_icons()));
+            }
+            for (path, bytes) in ICONS.into_iter().zip([big, little]) {
+                sample
+                    .source
+                    .extend(bytes.iter().map(|bytes| (path, bytes.clone())));
+            }
+            sample.write();
+            let mine = sample.tree("mods/Mine/Mine.mpq");
+            let report = sample.build(mode).unwrap();
+            // Without a file in the Mod the game uses its own icons.
+            for path in ICONS {
+                assert_eq!(sample.output(&report, path), None, "{mode} {index}");
+            }
+            let expected = if *noted { vec![NOTE] } else { vec![] };
+            assert_eq!(notes(&report), expected, "{mode} {index}");
+            assert_eq!(sample.tree("mods/Mine/Mine.mpq"), mine, "{mode} {index}");
+            // The Hub's `validate_map_output` refuses a minimap product with any of these.
+            if mode.starts_with("Map") {
+                for path in [
+                    OVERLAY,
+                    "data/hd/global/ui/panel/hud_02/navwatch_full.sprite",
+                    "data/hd/global/ui/panel/hud_02/navwatch_full.lowend.sprite",
+                ] {
+                    assert_eq!(sample.output(&report, path), None, "{path}");
+                }
+            }
         }
     }
 }

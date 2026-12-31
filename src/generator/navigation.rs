@@ -14,8 +14,8 @@ pub(super) fn finish(
     mpq: &Path,
     report: &mut super::BuildAudioModReport,
 ) -> Result<(), String> {
-    let icons = || layer::unit_icons(mpq).map(|path| std::fs::read(path).ok());
-    let before = icons();
+    let custom_icons =
+        has_navigation(&report.feature_groups) && layer::has_custom_unit_icons(mpq, storage);
     if let Some(nav) = nav {
         let storage = storage.ok_or("导航加工需要游戏原版数据")?;
         let owner = &nav.group.fingerprint;
@@ -36,13 +36,9 @@ pub(super) fn finish(
         )?;
         super::write_file(&mpq.join(layer::VERSION_FILE), &nav.game_version)?;
     }
-    // An additive build can inherit Map or MapWalk without downloading a new layer.
+    // An additive build can inherit navigation without downloading a new layer.
     normalize_map_resources(mpq, &report.feature_groups)?;
-    if before
-        .iter()
-        .zip(icons())
-        .any(|(before, after)| before.is_some() && *before != after)
-    {
+    if custom_icons {
         report.compatibility.push(layer::icons_restored_note());
     }
     Ok(())
@@ -76,15 +72,18 @@ fn remove_overlay_timers(node: &mut serde_json::Value) -> bool {
     changed
 }
 
+fn has_navigation(groups: &[ModFeatureGroup]) -> bool {
+    groups.iter().any(|group| group.id.starts_with("d2rnav_"))
+}
+
 fn normalize_map_resources(mpq: &Path, groups: &[ModFeatureGroup]) -> Result<(), String> {
-    if !groups.iter().any(|group| group.id.starts_with("d2rnav_")) {
+    if !has_navigation(groups) {
         return Ok(());
     }
-    // A Mod keeps its own unit icons in every mode, unless D2RNav cannot recognize them.
-    if !layer::unit_icons_fit(mpq) {
-        for icon in layer::unit_icons(mpq) {
-            remove_map_override(&icon)?;
-        }
+    // All five modes find the map through the game's own player icon. Without
+    // a file in the Mod the game uses its own.
+    for icon in layer::unit_icons(mpq) {
+        remove_map_override(&icon)?;
     }
     if !groups
         .iter()
@@ -174,7 +173,7 @@ fn map_removes_only_d2rnav_overlay_timers_and_dedicated_assets() {
 }
 
 #[test]
-fn all_modes_preserve_staged_automap_resources() {
+fn every_mode_drops_only_the_unit_icons_of_the_automap() {
     use std::fs;
     let root = std::env::temp_dir().join(format!("nav-units-{}", uuid::Uuid::new_v4()));
     let source = root.join("source.mpq");
@@ -190,20 +189,17 @@ fn all_modes_preserve_staged_automap_resources() {
     for name in other {
         fs::write(source.join(relative).join(name), b"source").unwrap();
     }
-    // Icons of the game's own size, which D2RNav can work with.
-    let mut sheets = Vec::new();
-    for (name, size) in icons.into_iter().zip([[560u32, 36, 68], [288, 18, 34]]) {
-        let mut sheet = vec![0; 32];
-        sheet[6..8].copy_from_slice(&(size[2] as u16).to_le_bytes());
-        sheet[8..12].copy_from_slice(&size[0].to_le_bytes());
-        sheet[12..16].copy_from_slice(&size[1].to_le_bytes());
-        sheet[20] = 8;
-        fs::write(source.join(relative).join(name), &sheet).unwrap();
-        sheets.push(sheet);
+    let staged_icons = || icons.map(|name| staged.join(relative).join(name));
+    for name in icons {
+        fs::write(source.join(relative).join(name), b"source icon").unwrap();
     }
     super::copy_directory(&source, &staged).unwrap();
     normalize_map_resources(&staged, &[]).unwrap();
+    assert!(staged_icons().iter().all(|icon| icon.is_file()));
     for mode in ["Full", "Head", "Feet", "Map", "MapWalk"] {
+        for icon in staged_icons() {
+            fs::write(icon, b"source icon").unwrap();
+        }
         let group = ModFeatureGroup {
             id: format!("d2rnav_{}", mode.to_ascii_lowercase()),
             recipe_version: 1,
@@ -213,9 +209,12 @@ fn all_modes_preserve_staged_automap_resources() {
         let groups = [group];
         normalize_map_resources(&staged, &groups).unwrap();
         normalize_map_resources(&staged, &groups).unwrap();
-        for (name, sheet) in icons.into_iter().zip(&sheets) {
-            assert_eq!(&fs::read(staged.join(relative).join(name)).unwrap(), sheet);
-            assert_eq!(&fs::read(source.join(relative).join(name)).unwrap(), sheet);
+        assert!(staged_icons().iter().all(|icon| !icon.exists()), "{mode}");
+        for name in icons {
+            assert_eq!(
+                fs::read(source.join(relative).join(name)).unwrap(),
+                b"source icon"
+            );
         }
         for name in other {
             assert_eq!(

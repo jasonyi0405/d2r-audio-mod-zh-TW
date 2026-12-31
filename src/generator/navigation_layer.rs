@@ -5,6 +5,7 @@
 //! numbers. Its scene files come from the China client, where some scenery
 //! differs: only the navigation's own entries are taken from them.
 use super::{decode_excel_text, parse_json_value, write_file, AudioModCompatibility};
+use crate::game_storage::Storage;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -100,8 +101,8 @@ const SCENES: &str = "data/hd/env/preset/";
 const SHADERS: &str = "data/hd/shaders/";
 
 /// Files that are merged here instead of by `composition::overlay`.
-/// The unit icons in the Map and MapWalk packages are the game's own. Copying
-/// them would only replace the Mod's.
+/// The unit icons in the Map and MapWalk packages are the game's own, which the
+/// game uses anyway once the Mod has none.
 pub(super) fn is_handled_here(rel: &str) -> bool {
     is_scene(rel) || rel.eq_ignore_ascii_case(VERSION_FILE) || is_unit_icon(rel)
 }
@@ -109,7 +110,7 @@ pub(super) fn is_handled_here(rel: &str) -> bool {
 fn is_unit_icon(rel: &str) -> bool {
     UNIT_ICONS
         .iter()
-        .any(|(name, _)| rel.eq_ignore_ascii_case(&format!("{AUTOMAP}/{name}")))
+        .any(|name| rel.eq_ignore_ascii_case(&format!("{AUTOMAP}/{name}")))
 }
 
 fn is_scene(rel: &str) -> bool {
@@ -646,37 +647,25 @@ fn add(scene: &mut Value, own: Own) -> Result<(), ()> {
 }
 
 const AUTOMAP: &str = "data/hd/global/ui/automap";
-const UNIT_ICONS: [(&str, [u32; 4]); 2] = [
-    // Sheet width and height, frame width, frames: the game's own sizes.
-    ("units.sprite", [560, 36, 68, 8]),
-    ("units.lowend.sprite", [288, 18, 34, 8]),
-];
+const UNIT_ICONS: [&str; 2] = ["units.sprite", "units.lowend.sprite"];
 
 pub(super) fn unit_icons(mpq: &Path) -> [PathBuf; 2] {
     let folder = mpq.join(AUTOMAP);
-    UNIT_ICONS.map(|(name, _)| folder.join(name))
+    UNIT_ICONS.map(|name| folder.join(name))
 }
 
-/// D2RNav finds the units on the minimap by the size of the game's own icons.
-/// A file that is missing leaves the game's own icon in place.
-pub(super) fn unit_icons_fit(mpq: &Path) -> bool {
+/// D2RNav recognizes the player on the map by the look of the game's own icon:
+/// its size, its colors, its outline and how it is cropped. An icon of the same
+/// size that is drawn differently can still hide the navigation or the monsters.
+pub(super) fn has_custom_unit_icons(mpq: &Path, storage: Option<&Storage>) -> bool {
     unit_icons(mpq)
         .iter()
         .zip(UNIT_ICONS)
-        .all(|(path, (_, expected))| match std::fs::read(path) {
-            Ok(bytes) => sprite_size(&bytes) == Some(expected),
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        .any(|(path, name)| match std::fs::read(path) {
+            Ok(own) => {
+                let rel = super::casc_path(&format!("{AUTOMAP}/{name}"));
+                storage.and_then(|game| game.read(&rel).ok()) != Some(own)
+            }
+            Err(_) => false,
         })
-}
-
-fn sprite_size(bytes: &[u8]) -> Option<[u32; 4]> {
-    let long = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    };
-    let frame = bytes
-        .get(6..8)
-        .map(|bytes| u32::from(u16::from_le_bytes([bytes[0], bytes[1]])))?;
-    Some([long(8)?, long(12)?, frame, long(20)?])
 }
